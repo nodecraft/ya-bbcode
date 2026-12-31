@@ -731,6 +731,39 @@ describe('Fuzz findings', () => {
 });
 
 describe('Nesting', () => {
+	it('keeps a valid tag after the last caret in a run of invalid brackets', () => {
+		expect(new yabbc().parse('[a^[b^[i]x[/i]')).toBe('[a^[b^<i>x</i>');
+	});
+
+	it('only ends literal text at a closing tag that starts its own bracket pair', () => {
+		const parser = new yabbc();
+		parser.registerTag('raw', { type: 'content', raw: true, replace: (_attr, text) => text });
+		for (const name of ['noparse', 'raw']) {
+			// Long enough that the parser jumps between closing tags instead of reading every tag
+			const body = `${'[b]x[/b]'.repeat(20)} [[/${name}] [i]y[/i]`;
+			expect(parser.parse(`[${name}]${body}[/${name}][u]z[/u]`)).toBe(`${body}<u>z</u>`);
+			expect(parser.parse(`[${name}][^[/${name}][b]x[/b]`)).toBe('[^<strong>x</strong>');
+		}
+	});
+
+	it('calls tag functions in document order across children and top-level siblings', () => {
+		const calls: string[] = [];
+		const parser = new yabbc();
+		parser.registerTag('x', {
+			type: 'replace',
+			open: (attr) => {
+				calls.push(attr);
+				return '';
+			},
+			close: (attr) => {
+				calls.push('/' + attr);
+				return '';
+			},
+		});
+		parser.parse('[x=a][x=b][/x][x=c][/x][/x][x=d][/x]');
+		expect(calls).toEqual(['a', 'b', '/b', 'c', '/c', '/a', 'd', '/d']);
+	});
+
 	it('renders nested tags when their parent has a later sibling', () => {
 		const parser = new yabbc();
 		// The [i] used to be dropped because [b] is followed by [u] inside the same parent
@@ -749,6 +782,12 @@ describe('Nesting', () => {
 	it('matches tag names regardless of case', () => {
 		const parser = new yabbc();
 		expect(parser.parse('[B]x[/b] [Quote=A]y[/QUOTE] [URL=https://example.com]z[/url]')).toBe('<strong>x</strong> <blockquote author="A">y</blockquote> <a href="https://example.com">z</a>');
+	});
+
+	it('distinguishes single-character tags that share a spelling cache slot', () => {
+		const parser = new yabbc();
+		parser.registerTag('¢', { type: 'replace', open: '<small>', close: '</small>' });
+		expect(parser.parse('[b][¢]a[/¢][/b][¢]b[/¢]')).toBe('<strong><small>a</small></strong><small>b</small>');
 	});
 
 	it('nests far deeper than the call stack allows', () => {
@@ -786,6 +825,14 @@ describe('Nesting', () => {
 });
 
 describe('Newlines', () => {
+	it('handles escaping and line breaks together when there are no tags', () => {
+		const input = '<\r\0\n&\r"\n>';
+		expect(new yabbc().parse(input)).toBe('&lt;<br/>&amp;<br/>&quot;<br/>&gt;');
+		expect(new yabbc({ paragraph: true }).parse(input)).toBe('<p>&lt;</p><p>&amp;</p><p>&quot;</p><p>&gt;</p>');
+		expect(new yabbc({ newline: false, paragraph: true }).parse(input)).toBe('<p>&lt;\r\n&amp;\r&quot;\n&gt;</p>');
+		expect(new yabbc({ sanitizeHtml: false }).parse(input)).toBe('<<br/>&<br/>"<br/>>');
+	});
+
 	it(String.raw`treats \r\n, \r and \n each as one newline`, () => {
 		expect(new yabbc().parse('a\r\nb\rc\nd\n\re')).toBe('a<br/>b<br/>c<br/>d<br/><br/>e');
 		expect(new yabbc({ paragraph: true }).parse('a\r\n[b]x[/b]')).toBe('<p>a</p><p><strong>x</strong></p>');
@@ -1011,6 +1058,24 @@ describe('Quoted attribute values', () => {
 		parser.parse(input);
 		return seen;
 	}
+
+	it('recognizes whitespace, flags and named values after a tag name', () => {
+		expect(capture('[item\u{A0}one two\tthree a="b" four five c=d]')).toEqual([
+			'b', { one: true, two: true, three: true, a: 'b', four: true, five: true, c: 'd' },
+		]);
+	});
+
+	it('still reads later values after a quote that never closes or a word without a key', () => {
+		expect(capture('[item a="b"c d=\'e f\' g="h]', { sanitizeHtml: false })).toEqual(['"b"c', { a: '"b"c', d: 'e f', g: '"h' }]);
+		expect(capture('[item a=b =x c d=e =y f g="h i"]')).toEqual(['b =x c', { a: 'b =x c', d: 'e =y f', g: 'h i' }]);
+		expect(capture('[item a=b =x flag]')).toEqual(['b', { 'a': 'b', '': 'x', 'flag': true }]);
+	});
+
+	it('keeps quoted values on their own lines across mixed line endings', () => {
+		const parser = new yabbc();
+		const input = '[quote="A]B"]a[/quote]\n[quote="C]D"]b[/quote]\r[quote="E]F"]c[/quote]';
+		expect(parser.parse(input)).toBe('<blockquote author="A]B">a</blockquote><blockquote author="C]D">b</blockquote><blockquote author="E]F">c</blockquote>');
+	});
 
 	it('come without their quotes, with sanitizeHtml on and off', () => {
 		for (const sanitizeHtml of [true, false]) {

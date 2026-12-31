@@ -124,8 +124,9 @@ interface QuoteMark {
 interface QuoteScan {
 	double: QuoteMark;
 	single: QuoteMark;
-	// The next newline at or after the last position searched from, since a quoted value never spans lines
-	lineEnd: number;
+	// Track each separately so an LF-only document doesn't search to the end for CR on every line.
+	nextLf: number;
+	nextCr: number;
 }
 
 // One parse() call's working state, kept off the instance so a tag function can safely call parse() again
@@ -156,6 +157,7 @@ const LINE_BREAK = '<br/>';
 const newlines = /\r\n|\r|\n/g;
 const placeholders = /\0(\d+);/g;
 const whitespace = /\s/;
+const escapableLines = /["&'<>\r\n]/g;
 const escapable = /["&'<>]/g;
 const tabOrNewline = /[\t\n\r]/;
 const relativeUrl = /^\.{0,2}\//;
@@ -197,21 +199,30 @@ function entityFor(character: string): string {
 
 /**
  * Escapes text for use in HTML content or attribute values to prevent XSS
- * Encodes quotes, angle brackets, and ampersands
+ * For text without tags, newlines can be converted in the same pass.
  */
-function escapeHtml(value: string): string {
+function escapeHtml(value: string, lineBreak?: string): string {
+	const pattern = lineBreak === undefined ? escapable : escapableLines;
 	// test() on a global regex resumes from lastIndex, which walks the matches without a callback or match array for each one
-	escapable.lastIndex = 0;
-	if (!escapable.test(value)) {
+	pattern.lastIndex = 0;
+	if (!pattern.test(value)) {
 		return value;
 	}
 	let escaped = '';
 	let copied = 0;
 	do {
-		const index = escapable.lastIndex - 1;
-		escaped += value.slice(copied, index) + entityFor(value.charAt(index));
-		copied = index + 1;
-	} while (escapable.test(value));
+		const index = pattern.lastIndex - 1;
+		const character = value.charAt(index);
+		if (character === '\r' || character === '\n') {
+			escaped += value.slice(copied, index) + lineBreak;
+			if (character === '\r' && value.charAt(index + 1) === '\n') {
+				pattern.lastIndex++;
+			}
+		} else {
+			escaped += value.slice(copied, index) + entityFor(character);
+		}
+		copied = pattern.lastIndex;
+	} while (pattern.test(value));
 	return escaped + value.slice(copied);
 }
 
@@ -285,8 +296,18 @@ function sanitizeUrl(url: string, allowedSchemes: string[]): string | undefined 
 
 // Where the tag name ends: at the first `=` in [tag=value], or at the first whitespace in [tag key=value flag]
 function nameEnd(content: string): number {
-	const end = content.search(/[=\s]/);
-	return end === -1 ? content.length : end;
+	// Short ASCII names are common. Leave long names and non-ASCII whitespace to the regex.
+	for (let i = 0; i < content.length; i++) {
+		const character = content.charAt(i);
+		if (character === '=' || character === ' ') {
+			return i;
+		}
+		if (character < ' ' || character > '~' || i === 16) {
+			const end = content.search(/[=\s]/);
+			return end === -1 ? content.length : end;
+		}
+	}
+	return content.length;
 }
 
 function tagName(content: string, caseSensitive: boolean): string {
@@ -295,6 +316,14 @@ function tagName(content: string, caseSensitive: boolean): string {
 		return name;
 	}
 	return name.toLowerCase();
+}
+
+function indexOrEnd(input: string, character: string, from: number): number {
+	const index = input.indexOf(character, from);
+	if (index === -1) {
+		return Infinity;
+	}
+	return index;
 }
 
 function whitespaceAt(content: string, from: number): number {
@@ -353,14 +382,18 @@ function keyedWordAt(content: string, from: number): number {
 /**
  * Reads a value wrapped in matching quotes at `start`, returning its text and where it ends. Undefined when the
  * value is not quoted, or its quote never closes, so it is read as unquoted text instead.
+ * Pass the same `unclosed` list for later values in a tag, since a mark that never closes won't close further on either.
  */
-function quotedValue(content: string, start: number, quotes: Quotes): [string, number] | undefined {
+function quotedValue(content: string, start: number, quotes: Quotes, unclosed?: string[]): [string, number] | undefined {
 	let mark = quotes.double;
 	if (!content.startsWith(mark, start)) {
 		mark = quotes.single;
 		if (!content.startsWith(mark, start)) {
 			return undefined;
 		}
+	}
+	if (unclosed?.includes(mark)) {
+		return undefined;
 	}
 	const from = start + mark.length;
 	// A quote inside the value, as in "Bob "the Builder"", only closes it when whitespace or the end follows
@@ -372,6 +405,7 @@ function quotedValue(content: string, start: number, quotes: Quotes): [string, n
 		}
 		index = content.indexOf(mark, end);
 	}
+	unclosed?.push(mark);
 	return undefined;
 }
 
@@ -379,14 +413,21 @@ function quotedValue(content: string, start: number, quotes: Quotes): [string, n
 function addAttributes(content: string, start: number, attrs: TagAttributes, quotes: Quotes): string {
 	let firstValue = '';
 	let index = start;
+	// Consecutive flags share the same next '=' (or none).
+	let equals = -1;
+	// Both remember a search that reached the end, so later values don't repeat it
+	const unclosed: string[] = [];
+	let moreKeyed = true;
 	while (index < content.length) {
 		if (whitespace.test(content.charAt(index))) {
 			index++;
 			continue;
 		}
 		const wordEnd = whitespaceAt(content, index);
-		const equals = content.indexOf('=', index);
-		if (equals === -1 || equals > wordEnd) {
+		if (equals < index) {
+			equals = indexOrEnd(content, '=', index);
+		}
+		if (equals > wordEnd) {
 			const flag = content.slice(index, wordEnd);
 			if (!dangerousKeys.has(flag.toLowerCase())) {
 				attrs[flag] = true;
@@ -396,13 +437,17 @@ function addAttributes(content: string, start: number, attrs: TagAttributes, quo
 		}
 		const key = content.slice(index, equals);
 		let value: string;
-		const quoted = quotedValue(content, equals + 1, quotes);
+		const quoted = quotedValue(content, equals + 1, quotes, unclosed);
 		if (quoted === undefined) {
 			// SMF writes names unquoted, as in author=John Smith link=…, so bare words before another key=value join the value
 			let end = whitespaceAt(content, equals + 1);
-			const keyed = keyedWordAt(content, end);
-			if (keyed !== -1) {
-				end = keyed;
+			if (moreKeyed) {
+				const keyed = keyedWordAt(content, end);
+				if (keyed === -1) {
+					moreKeyed = false;
+				} else {
+					end = keyed;
+				}
 			}
 			value = content.slice(equals + 1, end);
 			index = end;
@@ -476,14 +521,6 @@ function breakLines(text: string, lineBreak: string): string {
 // How many newlines one piece of text has spliced in by hand before the rest goes to the regex
 const maxSplicedNewlines = 8;
 
-function indexOrEnd(input: string, character: string, from: number): number {
-	const index = input.indexOf(character, from);
-	if (index === -1) {
-		return Infinity;
-	}
-	return index;
-}
-
 // Where text ending at `end` stops once the newline that only put a block tag on its own line is dropped
 function endBeforeNewline(input: string, start: number, end: number): number {
 	if (end === start) {
@@ -521,19 +558,26 @@ function onlyNewlines(input: string, start: number, end: number): boolean {
 	return true;
 }
 
-function quoteMark(text: string, opener: string): QuoteMark {
-	return { text, opener, next: -1, closeFrom: -1, close: -1, closeLimit: -1 };
+function quoteMark(text: string, opener: string, next: number): QuoteMark {
+	return { text, opener, next, closeFrom: -1, close: -1, closeLimit: -1 };
 }
 
 // Most documents have no quoted values at all, so they skip looking for them in every tag
 function quoteScan(input: string, quotes: Quotes, from: number): QuoteScan | undefined {
-	if (!input.includes(quotes.doubleOpener, from) && !input.includes(quotes.singleOpener, from)) {
+	const equals = input.indexOf('=', from);
+	if (equals === -1) {
+		return undefined;
+	}
+	const double = indexOrEnd(input, quotes.doubleOpener, equals);
+	const single = indexOrEnd(input, quotes.singleOpener, equals);
+	if (double === Infinity && single === Infinity) {
 		return undefined;
 	}
 	return {
-		double: quoteMark(quotes.double, quotes.doubleOpener),
-		single: quoteMark(quotes.single, quotes.singleOpener),
-		lineEnd: -1,
+		double: quoteMark(quotes.double, quotes.doubleOpener, double),
+		single: quoteMark(quotes.single, quotes.singleOpener, single),
+		nextLf: -1,
+		nextCr: -1,
 	};
 }
 
@@ -545,10 +589,13 @@ function nextOpener(input: string, mark: QuoteMark, from: number): number {
 }
 
 function lineEndFrom(input: string, scan: QuoteScan, from: number): number {
-	if (scan.lineEnd < from) {
-		scan.lineEnd = Math.min(indexOrEnd(input, '\n', from), indexOrEnd(input, '\r', from));
+	if (scan.nextLf < from) {
+		scan.nextLf = indexOrEnd(input, '\n', from);
 	}
-	return scan.lineEnd;
+	if (scan.nextCr < from) {
+		scan.nextCr = indexOrEnd(input, '\r', from);
+	}
+	return Math.min(scan.nextLf, scan.nextCr);
 }
 
 /**
@@ -668,22 +715,16 @@ function tagText(doc: Doc, slot: number, escape = false): string {
 	return breakLines(text, lineBreak);
 }
 
-// Makes every unclaimed tag opened after `parent` its child. They are always the tail of `orphans`, so each tag is moved once.
-function adopt(parent: OpenTag, orphans: OpenTag[]): void {
-	let first = orphans.length;
-	while (first > 0 && (orphans[first - 1] as OpenTag).slot > parent.slot) {
-		first--;
-	}
-	if (first === orphans.length) {
-		return;
-	}
-	parent.firstChild = orphans[first];
-	for (let i = first; i < orphans.length; i++) {
-		const child = orphans[i] as OpenTag;
+// Pop unclaimed tags newer than the parent, prepending each so the children end up in document order.
+function adopt(parent: OpenTag, head: OpenTag | undefined): OpenTag | undefined {
+	while (head !== undefined && head.slot > parent.slot) {
+		const child = head;
+		head = child.nextSibling;
 		child.parent = parent;
-		child.nextSibling = orphans[i + 1];
+		child.nextSibling = parent.firstChild;
+		parent.firstChild = child;
 	}
-	orphans.length = first;
+	return head;
 }
 
 /**
@@ -715,55 +756,48 @@ function kindOf(kinds: Map<string, TagKind>, tags: TagsMap, content: string, cas
 
 // Whether `input` reads `text` at `start`, compared in place so a repeated tag needs no new string
 function spells(text: string, input: string, start: number, length: number): boolean {
-	if (text.length !== length) {
-		return false;
-	}
-	for (let i = 0; i < length; i++) {
-		if (text.codePointAt(i) !== input.codePointAt(start + i)) {
-			return false;
-		}
-	}
-	return true;
+	return text.length === length && input.startsWith(text, start);
 }
 
 // Size of the table of recently seen spellings, and the longest spelling worth keeping in it
 const recentSize = 64;
 const recentMaxLength = 16;
 
+// How many opening tags are skipped one by one in literal text before jumping between closing tags, which only pays off in longer blocks
+const maxSkippedOpeners = 8;
+
 /**
  * Finds every tag in one pass, pairs opening and closing tags and links them into a tree.
  * Returns the first top-level tag, or undefined when the input has no opening tag.
  */
-function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean): OpenTag | undefined {
+function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean, from: number): OpenTag | undefined {
 	const { input, parts, bounds } = doc;
 	const kinds = new Map<string, TagKind>();
-	// Documents repeat a few short tags, so the last spelling seen per hash is checked before allocating and hashing a new string
+	// An opening tag and its closing tag often have the same spelling. Keep a small cache for interleaved tags.
+	let spelling: Spelling | undefined;
 	const recent: (Spelling | undefined)[] = [];
-	// Opening tags no parent has claimed yet, in document order
-	const orphans: OpenTag[] = [];
+	// Until a parent claims a tag, nextSibling links it to the previous unclaimed tag.
+	let orphans: OpenTag | undefined;
 	let unclosed = 0;
 	// The ignore tag (e.g. noparse) or raw content tag whose contents are currently being skipped as plain text
 	let ignoring: TagKind | undefined;
+	let skippedOpeners = 0;
 	// Only <br/> needs it: retained newlines are harmless and paragraph breaks still separate the text around a block
 	const trimBlocks = doc.lineBreak === LINE_BREAK;
 	// Whether the last tag was a block tag that dropped the newline after it
 	let afterBlock = false;
 	let textStart = 0;
-	let from = input.indexOf('[');
-	// Searched from the first bracket on, so text without any never looks for quoted values
-	let scan: QuoteScan | undefined;
-	if (from === -1) {
-		from = input.length;
-	} else {
-		scan = quoteScan(input, doc.quotes, from);
-	}
+	const scan = quoteScan(input, doc.quotes, from);
 	// Cached positions of the next `]` and `^`, so input like `[[[[` is scanned once rather than once per bracket
 	let close = -1;
 	let caret = -1;
 
 	// A tag is `[`, one or more characters other than `]` and `^`, then `]`, though a `]` inside a quoted value doesn't end it
 	for (;;) {
-		const open = input.indexOf('[', from);
+		// In literal text only a closing tag matters. A caret can invalidate an earlier bracket, so keep
+		// the ordinary scan until the last caret has been passed.
+		const literal = ignoring !== undefined && skippedOpeners >= maxSkippedOpeners && caret === Infinity;
+		const open = input.indexOf(literal ? '[/' : '[', from);
 		if (open === -1) {
 			break;
 		}
@@ -777,8 +811,8 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean): OpenTag | u
 			caret = indexOrEnd(input, '^', open + 1);
 		}
 		if (caret < close) {
-			// No bracket before the caret can start a tag either, as each would run into it too
-			from = caret + 1;
+			// Every opening bracket through the last caret before this ']' is invalid.
+			from = input.lastIndexOf('^', close - 1) + 1;
 			continue;
 		}
 		// Inside an ignore or raw tag a quote is plain text, so it must not stretch a tag over the closing one
@@ -801,22 +835,40 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean): OpenTag | u
 		}
 		// Tags inside an ignore tag are plain text, so they never get a slot that could pair with a tag outside it
 		if (ignoring !== undefined && !isClosing) {
+			skippedOpeners++;
 			continue;
 		}
 		const length = close - nameStart;
-		const hash = ((input.codePointAt(nameStart) ?? 0) + ((input.codePointAt(close - 1) ?? 0) * 3) + (length * 7)) % recentSize;
-		let spelling = recent[hash];
-		if (spelling === undefined || !spells(spelling.content, input, nameStart, length)) {
-			const content = input.slice(nameStart, close);
-			spelling = { content, kind: kindOf(kinds, tags, content, caseSensitive) };
-			if (length <= recentMaxLength) {
+		if (length === 1) {
+			// Tags like [*], [b] and [i] can use the character itself for both lookup and comparison.
+			const content = input.charAt(nameStart);
+			const hash = (input.codePointAt(nameStart) ?? 0) % recentSize;
+			spelling = recent[hash];
+			if (spelling === undefined || spelling.content !== content) {
+				spelling = { content, kind: kindOf(kinds, tags, content, caseSensitive) };
 				recent[hash] = spelling;
+			}
+		} else if (spelling === undefined || !spells(spelling.content, input, nameStart, length)) {
+			const hash = ((input.codePointAt(nameStart) ?? 0) + ((input.codePointAt(close - 1) ?? 0) * 3) + (length * 7)) % recentSize;
+			spelling = recent[hash];
+			if (spelling === undefined || !spells(spelling.content, input, nameStart, length)) {
+				const content = input.slice(nameStart, close);
+				spelling = { content, kind: kindOf(kinds, tags, content, caseSensitive) };
+				if (length <= recentMaxLength) {
+					recent[hash] = spelling;
+				}
 			}
 		}
 		const { content, kind } = spelling;
 		let raw = false;
 		if (ignoring !== undefined) {
 			if (kind !== ignoring) {
+				continue;
+			}
+			// A skipped '[' in the same bracket pair consumes this closer, as in [[/noparse].
+			if (literal && input.indexOf('[', input.lastIndexOf(']', open - 1) + 1) !== open) {
+				// Text like this gains nothing from jumping ahead, so the rest of the block is scanned normally
+				skippedOpeners = -Infinity;
 				continue;
 			}
 			ignoring = undefined;
@@ -858,7 +910,7 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean): OpenTag | u
 				kind.lastOpen = opener.previousOpen;
 				opener.closeSlot = slot;
 				unclosed--;
-				adopt(opener, orphans);
+				orphans = adopt(opener, orphans);
 			}
 			continue;
 		}
@@ -870,17 +922,20 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean): OpenTag | u
 			content,
 			parent: undefined,
 			firstChild: undefined,
-			nextSibling: undefined,
+			nextSibling: orphans,
 			previousOpen: kind.lastOpen,
 			attr: '',
 			attrs: undefined,
 		};
 		kind.lastOpen = tag;
 		unclosed++;
-		orphans.push(tag);
-		if (kind.literal) {
-			ignoring = kind;
+		orphans = tag;
+		if (!kind.literal) {
+			continue;
 		}
+
+		ignoring = kind;
+		skippedOpeners = 0;
 	}
 
 	parts.push(textBetween(doc, textStart, input.length));
@@ -896,14 +951,19 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean): OpenTag | u
 			}
 		}
 		if (firstUnclosed !== undefined) {
-			adopt(firstUnclosed, orphans);
+			orphans = adopt(firstUnclosed, orphans);
 		}
 	}
 
-	for (let i = 0; i < orphans.length; i++) {
-		(orphans[i] as OpenTag).nextSibling = orphans[i + 1];
+	// The remaining stack holds the top-level tags, newest first.
+	let root: OpenTag | undefined;
+	while (orphans !== undefined) {
+		const tag: OpenTag = orphans;
+		orphans = tag.nextSibling;
+		tag.nextSibling = root;
+		root = tag;
 	}
-	return orphans[0];
+	return root;
 }
 
 function resolve(doc: Doc, slot: number, value: string): void {
@@ -1397,18 +1457,29 @@ class yabbcode {
 		if (input.includes(PLACEHOLDER_START)) {
 			input = input.replaceAll(PLACEHOLDER_START, '');
 		}
-		let quotes = rawQuotes;
-		if (this.config.sanitizeHtml) {
-			input = escapeHtml(input);
-			quotes = escapedQuotes;
-		}
-
 		let lineBreak: string | undefined;
 		if (this.config.newline) {
 			lineBreak = LINE_BREAK;
 			if (this.config.paragraph) {
 				lineBreak = PARAGRAPH_BREAK;
 			}
+		}
+		// Escaping can only move the first bracket to the right, so this is a safe starting point either way.
+		const firstOpen = input.indexOf('[');
+		if (firstOpen === -1) {
+			escapable.lastIndex = 0;
+			if (this.config.sanitizeHtml && escapable.test(input)) {
+				input = escapeHtml(input, lineBreak);
+			} else if (lineBreak !== undefined && (input.includes('\n') || input.includes('\r'))) {
+				input = breakLines(input, lineBreak);
+			}
+			return this.config.paragraph ? '<p>' + input + '</p>' : input;
+		}
+
+		let quotes = rawQuotes;
+		if (this.config.sanitizeHtml) {
+			input = escapeHtml(input);
+			quotes = escapedQuotes;
 		}
 		const doc: Doc = {
 			input,
@@ -1423,7 +1494,7 @@ class yabbcode {
 		};
 		const { parts } = doc;
 
-		const root = buildTree(doc, this.tags, this.config.caseSensitive === true);
+		const root = buildTree(doc, this.tags, this.config.caseSensitive === true, firstOpen);
 		if (this.config.paragraph) {
 			parts[0] = '<p>' + parts[0];
 			parts[parts.length - 1] += '</p>';
