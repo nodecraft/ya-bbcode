@@ -24,6 +24,8 @@ export const scalingScenarios: ScalingScenario[] = [
 	{ name: 'Images', build: size => '[img]https://example.com/a.png[/img]'.repeat(size / 2) },
 	{ name: 'Unknown tags', build: size => '[foo]x[/foo]'.repeat(size / 2) },
 	{ name: 'Mixed-case names', build: size => '[B]x[/b][QuOtE=a]y[/QUOTE]'.repeat(size / 4) },
+	{ name: 'Quoted values on separate lines', build: size => '[quote="a"]x[/quote]\n'.repeat(size / 2) },
+	{ name: 'Flags before a named attribute', build: size => `[quote${' flag'.repeat(size)} author=Admin]x[/quote]` },
 	{ name: 'Nested depth', build: size => `${'[b]'.repeat(size / 2)}x${'[/b]'.repeat(size / 2)}` },
 	{ name: 'Unclosed + stray closers', build: size => '[b]'.repeat(size / 2) + '[/i]'.repeat(size / 2) },
 	{ name: 'Unclosed list items', build: size => '[*]'.repeat(size) },
