@@ -739,7 +739,8 @@ describe('Nesting', () => {
 		const parser = new yabbc();
 		parser.registerTag('raw', { type: 'content', raw: true, replace: (_attr, text) => text });
 		for (const name of ['noparse', 'raw']) {
-			const body = `[b]x[/b] [[/${name}] [i]y[/i]`;
+			// Long enough that the parser jumps between closing tags instead of reading every tag
+			const body = `${'[b]x[/b]'.repeat(20)} [[/${name}] [i]y[/i]`;
 			expect(parser.parse(`[${name}]${body}[/${name}][u]z[/u]`)).toBe(`${body}<u>z</u>`);
 			expect(parser.parse(`[${name}][^[/${name}][b]x[/b]`)).toBe('[^<strong>x</strong>');
 		}
@@ -1062,6 +1063,12 @@ describe('Quoted attribute values', () => {
 		expect(capture('[item\u{A0}one two\tthree a="b" four five c=d]')).toEqual([
 			'b', { one: true, two: true, three: true, a: 'b', four: true, five: true, c: 'd' },
 		]);
+	});
+
+	it('still reads later values after a quote that never closes or a word without a key', () => {
+		expect(capture('[item a="b"c d=\'e f\' g="h]', { sanitizeHtml: false })).toEqual(['"b"c', { a: '"b"c', d: 'e f', g: '"h' }]);
+		expect(capture('[item a=b =x c d=e =y f g="h i"]')).toEqual(['b =x c', { a: 'b =x c', d: 'e =y f', g: 'h i' }]);
+		expect(capture('[item a=b =x flag]')).toEqual(['b', { 'a': 'b', '': 'x', 'flag': true }]);
 	});
 
 	it('keeps quoted values on their own lines across mixed line endings', () => {

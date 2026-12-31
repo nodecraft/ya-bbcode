@@ -382,14 +382,18 @@ function keyedWordAt(content: string, from: number): number {
 /**
  * Reads a value wrapped in matching quotes at `start`, returning its text and where it ends. Undefined when the
  * value is not quoted, or its quote never closes, so it is read as unquoted text instead.
+ * Pass the same `unclosed` list for later values in a tag, since a mark that never closes won't close further on either.
  */
-function quotedValue(content: string, start: number, quotes: Quotes): [string, number] | undefined {
+function quotedValue(content: string, start: number, quotes: Quotes, unclosed?: string[]): [string, number] | undefined {
 	let mark = quotes.double;
 	if (!content.startsWith(mark, start)) {
 		mark = quotes.single;
 		if (!content.startsWith(mark, start)) {
 			return undefined;
 		}
+	}
+	if (unclosed?.includes(mark)) {
+		return undefined;
 	}
 	const from = start + mark.length;
 	// A quote inside the value, as in "Bob "the Builder"", only closes it when whitespace or the end follows
@@ -401,6 +405,7 @@ function quotedValue(content: string, start: number, quotes: Quotes): [string, n
 		}
 		index = content.indexOf(mark, end);
 	}
+	unclosed?.push(mark);
 	return undefined;
 }
 
@@ -410,6 +415,9 @@ function addAttributes(content: string, start: number, attrs: TagAttributes, quo
 	let index = start;
 	// Consecutive flags share the same next '=' (or none).
 	let equals = -1;
+	// Both remember a search that reached the end, so later values don't repeat it
+	const unclosed: string[] = [];
+	let moreKeyed = true;
 	while (index < content.length) {
 		if (whitespace.test(content.charAt(index))) {
 			index++;
@@ -429,13 +437,17 @@ function addAttributes(content: string, start: number, attrs: TagAttributes, quo
 		}
 		const key = content.slice(index, equals);
 		let value: string;
-		const quoted = quotedValue(content, equals + 1, quotes);
+		const quoted = quotedValue(content, equals + 1, quotes, unclosed);
 		if (quoted === undefined) {
 			// SMF writes names unquoted, as in author=John Smith link=…, so bare words before another key=value join the value
 			let end = whitespaceAt(content, equals + 1);
-			const keyed = keyedWordAt(content, end);
-			if (keyed !== -1) {
-				end = keyed;
+			if (moreKeyed) {
+				const keyed = keyedWordAt(content, end);
+				if (keyed === -1) {
+					moreKeyed = false;
+				} else {
+					end = keyed;
+				}
 			}
 			value = content.slice(equals + 1, end);
 			index = end;
@@ -751,6 +763,9 @@ function spells(text: string, input: string, start: number, length: number): boo
 const recentSize = 64;
 const recentMaxLength = 16;
 
+// How many opening tags are skipped one by one in literal text before jumping between closing tags, which only pays off in longer blocks
+const maxSkippedOpeners = 8;
+
 /**
  * Finds every tag in one pass, pairs opening and closing tags and links them into a tree.
  * Returns the first top-level tag, or undefined when the input has no opening tag.
@@ -766,6 +781,7 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean, from: number
 	let unclosed = 0;
 	// The ignore tag (e.g. noparse) or raw content tag whose contents are currently being skipped as plain text
 	let ignoring: TagKind | undefined;
+	let skippedOpeners = 0;
 	// Only <br/> needs it: retained newlines are harmless and paragraph breaks still separate the text around a block
 	const trimBlocks = doc.lineBreak === LINE_BREAK;
 	// Whether the last tag was a block tag that dropped the newline after it
@@ -780,7 +796,7 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean, from: number
 	for (;;) {
 		// In literal text only a closing tag matters. A caret can invalidate an earlier bracket, so keep
 		// the ordinary scan until the last caret has been passed.
-		const literal = ignoring !== undefined && caret === Infinity;
+		const literal = ignoring !== undefined && skippedOpeners >= maxSkippedOpeners && caret === Infinity;
 		const open = input.indexOf(literal ? '[/' : '[', from);
 		if (open === -1) {
 			break;
@@ -819,6 +835,7 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean, from: number
 		}
 		// Tags inside an ignore tag are plain text, so they never get a slot that could pair with a tag outside it
 		if (ignoring !== undefined && !isClosing) {
+			skippedOpeners++;
 			continue;
 		}
 		const length = close - nameStart;
@@ -850,6 +867,8 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean, from: number
 			}
 			// A skipped '[' in the same bracket pair consumes this closer, as in [[/noparse].
 			if (literal && input.indexOf('[', input.lastIndexOf(']', open - 1) + 1) !== open) {
+				// Text like this gains nothing from jumping ahead, so the rest of the block is scanned normally
+				skippedOpeners = -Infinity;
 				continue;
 			}
 			ignoring = undefined;
@@ -911,9 +930,12 @@ function buildTree(doc: Doc, tags: TagsMap, caseSensitive: boolean, from: number
 		kind.lastOpen = tag;
 		unclosed++;
 		orphans = tag;
-		if (kind.literal) {
-			ignoring = kind;
+		if (!kind.literal) {
+			continue;
 		}
+
+		ignoring = kind;
+		skippedOpeners = 0;
 	}
 
 	parts.push(textBetween(doc, textStart, input.length));
