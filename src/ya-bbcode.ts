@@ -285,15 +285,8 @@ function sanitizeUrl(url: string, allowedSchemes: string[]): string | undefined 
 
 // Where the tag name ends: at the first `=` in [tag=value], or at the first whitespace in [tag key=value flag]
 function nameEnd(content: string): number {
-	const firstEquals = content.indexOf('=');
-	const firstSpace = content.indexOf(' ');
-	if (firstSpace === -1 || (firstEquals !== -1 && firstEquals < firstSpace)) {
-		if (firstEquals === -1) {
-			return content.length;
-		}
-		return firstEquals;
-	}
-	return content.search(whitespace);
+	const end = content.search(/[=\s]/);
+	return end === -1 ? content.length : end;
 }
 
 function tagName(content: string, caseSensitive: boolean): string {

@@ -333,6 +333,7 @@ describe('ya-bbcode', () => {
 			close: '</code>',
 		});
 		expect(parser.parse('[code skip-lint]test[/code]')).toBe('<code class="skip-lint">test</code>');
+		expect(parser.parse('[code\tskip-lint]test[/code]')).toBe('<code class="skip-lint">test</code>');
 		expect(parser.parse('[code skip-lint highlight]test[/code]')).toBe('<code class="skip-lint highlight">test</code>');
 	});
 	it('Space-separated attributes: key=value pairs', () => {
@@ -344,6 +345,8 @@ describe('ya-bbcode', () => {
 		});
 		expect(parser.parse('[code lang=javascript]test[/code]')).toBe('<code lang="javascript">test</code>');
 		expect(parser.parse('[code lang=python]test[/code]')).toBe('<code lang="python">test</code>');
+		expect(parser.parse('[code\tlang=python]test[/code]')).toBe('<code lang="python">test</code>');
+		expect(parser.parse('[code\nlang=python]test[/code]')).toBe('<code lang="python">test</code>');
 	});
 	it('Space-separated attributes: mixed boolean and key=value', () => {
 		const parser = new yabbc();
